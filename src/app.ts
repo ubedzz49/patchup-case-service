@@ -9,6 +9,8 @@ import { screen, type ScreeningAnswers } from "./domain/screening.js";
 import { buildPlan } from "./domain/plan.js";
 import { confirmable, joinWindowOpen, validateOptions } from "./domain/scheduling.js";
 import { downloadUrl, uploadUrl } from "./s3.js";
+import { registerTrust } from "./trust.js";
+import { partyLinkExpired } from "./domain/trust.js";
 
 const UPLOADS = process.env.UPLOADS_BUCKET ?? "patchup-uploads";
 const TERMS_VERSION = "2026-12-27";
@@ -495,6 +497,7 @@ export function buildApp(db: pg.Pool) {
     const p = await db.query("SELECT * FROM case_parties WHERE id = $1", [partyId]);
     if (!p.rows[0]) throw new HttpError(404, "invalid_link");
     const cs = await db.query("SELECT * FROM cases WHERE id = $1", [p.rows[0].case_id]);
+    if (partyLinkExpired(cs.rows[0].closed_at, new Date())) throw new HttpError(410, "link_expired", "This case is closed and the link has expired");
     return { party: p.rows[0], row: cs.rows[0] };
   }
 
@@ -606,6 +609,8 @@ export function buildApp(db: pg.Pool) {
     }
     return { ok: true };
   });
+
+  registerTrust(app, { db, svc, publicUrl: PUBLIC_URL, linkSecret: process.env.INTERNAL_SERVICE_TOKEN ?? "", access, partyContext, sms, notify, systemMessage });
 
   return app;
 }
