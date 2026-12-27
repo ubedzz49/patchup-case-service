@@ -8,7 +8,7 @@ const B = { id: "b", religion: "hinduism" };
 
 describe("buildPlan", () => {
   it("builds the 14-sitting plan with one scholar", () => {
-    const plan = buildPlan([A, B], "psy", [{ id: "sch", religion: "islam" }]);
+    const plan = buildPlan([A, B], { id: "psy" }, [{ id: "sch", religion: "islam" }]);
     expect(plan).toHaveLength(14);
     expect(plan.map((s) => s.kind)).toEqual([
       "one_on_one", "one_on_one", "one_on_one", "one_on_one",
@@ -23,7 +23,7 @@ describe("buildPlan", () => {
   });
 
   it("gives 30 minutes with the psychologist when there is no scholar", () => {
-    const plan = buildPlan([A, B], "psy", []);
+    const plan = buildPlan([A, B], { id: "psy" }, []);
     const ones = plan.filter((s) => s.kind === "one_on_one");
     expect(ones).toHaveLength(2);
     expect(ones.every((s) => s.minutes === 30 && s.expertIds.join() === "psy")).toBe(true);
@@ -31,11 +31,28 @@ describe("buildPlan", () => {
   });
 
   it("matches each party with the scholar of their own faith when there are two", () => {
-    const plan = buildPlan([A, B], "psy", [{ id: "s-hindu", religion: "hinduism" }, { id: "s-muslim", religion: "islam" }]);
+    const plan = buildPlan([A, B], { id: "psy" }, [{ id: "s-hindu", religion: "hinduism" }, { id: "s-muslim", religion: "islam" }]);
     const scholarSittings = plan.filter((s) => s.label.includes("scholar"));
     expect(scholarSittings[0]).toMatchObject({ partyIds: ["a"], expertIds: ["s-muslim"] });
     expect(scholarSittings[1]).toMatchObject({ partyIds: ["b"], expertIds: ["s-hindu"] });
     expect(plan.find((s) => s.kind === "joint")!.expertIds).toEqual(["psy", "s-hindu", "s-muslim"]);
+  });
+});
+
+describe("plan labels", () => {
+  it("uses first names and expert names, never Party A/B", () => {
+    const plan = buildPlan(
+      [{ ...A, name: "sana khan" }, { ...B, name: "Rashid Ali" }],
+      { id: "psy", name: "Dr. Meera Kapoor" },
+      [{ id: "sch", religion: "islam", name: "Maulana Arif Qasmi" }],
+    );
+    const labels = plan.map((s) => s.label);
+    expect(labels[0]).toBe("Sana's call with Maulana Arif Qasmi (scholar)");
+    expect(labels[1]).toBe("Sana's call with Dr. Meera Kapoor (psychologist)");
+    expect(labels).toContain("Sana & Rashid, together: Listening");
+    expect(labels).toContain("Sana & Rashid, together: Mending");
+    expect(labels).toContain("Rashid's check-in with the panel");
+    expect(labels.join()).not.toMatch(/Party [AB]/);
   });
 });
 
