@@ -7,6 +7,7 @@ import type pg from "pg";
 import { HttpError, requireAdmin, requireCaller, requireInternal, type Caller } from "./http/auth.js";
 import { internalCall } from "./http/internal-client.js";
 import { inTx } from "./db/pool.js";
+import { msg } from "./domain/messages.js";
 import { EXPERT_REPORT_REASONS, needsProblemReport, retentionDue, TRANSCRIPT_DAYS, USER_REPORT_REASONS } from "./domain/trust.js";
 import { logger } from "./logger.js";
 import { keepTestimonial } from "./domain/panel.js";
@@ -239,8 +240,9 @@ export function registerTrust(app: FastifyInstance, d: TrustDeps) {
     await d.systemMessage(cs.id, "This case was closed because the conduct terms were broken. As agreed in the terms, there is no refund.");
     const link = `${d.publicUrl}/t/${transcriptToken(cs.id, d.linkSecret)}`;
     const parties = await db.query("SELECT phone FROM case_parties WHERE case_id = $1", [cs.id]);
-    for (const p of parties.rows) await d.sms(req, p.phone, "conduct_closed", `Patch Up: "${cs.display_name}" was closed after a conduct review. You can read the conversation here: ${link}`);
-    await d.notify(req, [cs.owner_id, ...experts.rows.map((e) => e.expert_id)], "case_closed", "Case closed after review", cs.display_name, `/app/cases/${cs.id}`);
+    for (const p of parties.rows) await d.sms(req, p.phone, "conduct_closed", msg(cs.preferred_language, "conduct_closed", { case: cs.display_name, link }));
+    await d.notify(req, [cs.owner_id], "case_closed", msg(cs.preferred_language, "n_closed_review_t"), cs.display_name, `/app/cases/${cs.id}`);
+    await d.notify(req, experts.rows.map((e) => e.expert_id), "case_closed", "Case closed after review", cs.display_name, `/expert/cases/${cs.id}`);
   }
 
   // ---- transcript link sent after a conduct closure (no account needed)

@@ -2,6 +2,7 @@
 // at a chosen slot). Public to request, an admin queue to work through, and the intake call's
 // notes and recording follow the caller into the case they register
 import { LANGUAGES } from "./domain/catalog.js";
+import { msg, when } from "./domain/messages.js";
 import crypto from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type pg from "pg";
@@ -69,8 +70,8 @@ export function registerCallbacks(app: FastifyInstance, d: CallbackDeps) {
       await d.sms(
         req, phone, b.kind === "explain" ? "explain_booked" : "callback_requested",
         b.kind === "explain"
-          ? `Patch Up: thank you, ${first}. We'll call you on ${ist(slot!)} for a free 10-minute chat about how Patch Up works. No obligation.`
-          : `Patch Up: thank you, ${first}. Someone from our team will call you${b.bestTime ? ` (${b.bestTime.trim()})` : " soon"} to understand what's happening and set things up with you.`,
+          ? msg(b.language, "callback_explain", { first, when: when(slot!, b.language) })
+          : msg(b.language, "callback_intake", { first, at: b.bestTime?.trim() ? `(${b.bestTime.trim()})` : msg(b.language, "soon") }),
       );
       reply.code(201);
       return { id };
@@ -107,7 +108,7 @@ export function registerCallbacks(app: FastifyInstance, d: CallbackDeps) {
       );
       if (!r.rows[0]) throw new HttpError(404, "not_found");
       if (req.body.status === "no_answer") {
-        await d.sms(req, r.rows[0].phone, "callback_missed", "Patch Up: we tried to call you just now. We'll try again soon, or you can start a case yourself any time on Patch Up.");
+        await d.sms(req, r.rows[0].phone, "callback_missed", msg(r.rows[0].language, "callback_missed"));
       }
       return { callback: await view(r.rows[0]) };
     },
