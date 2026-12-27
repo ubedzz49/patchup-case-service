@@ -46,3 +46,12 @@ export function startRetentionSweep(everyMs = 10 * 60_000) {
       .catch((err) => logger.warn({ err: (err as Error).message }, "retention sweep failed"));
   return setInterval(tick, everyMs);
 }
+
+// sitting reminders 24 h and 1 h before; the logic lives behind /internal/reminders/run
+export function startReminderSweep(everyMs = 5 * 60_000) {
+  const tick = () =>
+    internalCall<{ sent: number }>(CASE_SELF, "/internal/reminders/run", { body: {} })
+      .then((r) => r.sent && logger.info(r, "reminders sent"))
+      .catch((err) => logger.warn({ err: (err as Error).message }, "reminder sweep failed"));
+  return setInterval(tick, everyMs);
+}

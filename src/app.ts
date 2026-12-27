@@ -13,6 +13,8 @@ import { registerTrust } from "./trust.js";
 import { registerStall } from "./stall.js";
 import { partyLinkExpired } from "./domain/trust.js";
 import { caseCode, caseName } from "./domain/naming.js";
+import { MEDIATOR_SITTING_KINDS, mediatorProblem } from "./domain/panel.js";
+import { registerPanelTools } from "./panel-tools.js";
 
 const UPLOADS = process.env.UPLOADS_BUCKET ?? "patchup-uploads";
 const TERMS_VERSION = "2026-12-27";
@@ -55,6 +57,8 @@ type Access = { kind: "owner" | "expert" | "admin"; expertStatus?: string };
 
 export function buildApp(db: pg.Pool) {
   const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? "info" } });
+  // assigned once the v3 routes are registered (below); used by activation and confirmation
+  let panel!: ReturnType<typeof registerPanelTools>;
   app.setErrorHandler(errorHandler);
   app.get("/healthz", async () => ({ ok: true }));
 
@@ -122,6 +126,7 @@ export function buildApp(db: pg.Pool) {
       stalledAt: row.stalled_at,
       extendedAt: row.extended_at,
       forfeited: row.forfeited,
+      mediator: row.mediator_name ? { name: row.mediator_name, phone: seePhones ? row.mediator_phone : undefined } : null,
       myRole: a.kind,
       myExpertStatus: a.expertStatus ?? null,
       myPartyId: a.kind === "owner" && ownerParty ? ownerParty.id : null,
@@ -140,6 +145,7 @@ export function buildApp(db: pg.Pool) {
         billable: s.billable,
         status: s.status,
         scheduledAt: s.scheduled_at,
+        wasPaid: s.was_paid,
         actualMinutes: s.actual_minutes,
         noJoin: s.no_join,
         iAmIn: s.expert_ids.includes(viewerId) || (ownerParty ? s.party_ids.includes(ownerParty.id) && a.kind === "owner" : false),
@@ -186,6 +192,11 @@ export function buildApp(db: pg.Pool) {
     const parties = b.parties.map((p, i) => ({ ...p, phone: b.ownerIsParty && i === 0 ? owner.phone : p.phone.replace(/[^\d]/g, "").slice(-10) }));
     if (parties.some((p) => !/^[6-9]\d{9}$/.test(p.phone))) throw new HttpError(400, "invalid_phone", "Every person needs a valid 10 digit mobile number");
     if (new Set(parties.map((p) => p.phone)).size !== parties.length) throw new HttpError(400, "duplicate_phone", "Each person needs a different phone number");
+    const mediator = b.mediator?.name?.trim() && b.mediator.phone ? { name: b.mediator.name.trim(), phone: b.mediator.phone.replace(/[^\d]/g, "").slice(-10) } : null;
+    if (mediator) {
+      const problem = mediatorProblem(mediator.phone, parties.map((p) => p.phone));
+      if (problem) throw new HttpError(400, "invalid_mediator", problem);
+    }
 
     const psych = people.get(b.psychologistId);
     if (!psych || psych.role !== "psychologist" || psych.verification !== "approved" || psych.status !== "active") throw new HttpError(400, "invalid_psychologist");
@@ -201,9 +212,9 @@ export function buildApp(db: pg.Pool) {
     const insertCase = () => inTx(db, async (tx) => {
       const { rows } = await tx.query(
         `INSERT INTO cases (id, code, display_name, owner_id, owner_is_party, category, sub_type, title, description, voice_note_key, since_text, hoped_outcome, preferred_language,
-           wants_scholar, share_recordings, screening, terms_version, consent_at)
-         VALUES ($15,$16,$17,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14, now()) RETURNING id`,
-        [c.id, b.ownerIsParty, b.category, b.subType, b.title.trim(), b.description.trim(), b.voiceNoteKey ?? null, b.sinceText ?? "", b.hopedOutcome ?? "", b.preferredLanguage ?? "en", b.wantsScholar, b.shareRecordings, JSON.stringify(b.screening), TERMS_VERSION, newId, caseCode(), displayName],
+           wants_scholar, share_recordings, screening, terms_version, consent_at, mediator_name, mediator_phone)
+         VALUES ($15,$16,$17,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14, now(), $18, $19) RETURNING id`,
+        [c.id, b.ownerIsParty, b.category, b.subType, b.title.trim(), b.description.trim(), b.voiceNoteKey ?? null, b.sinceText ?? "", b.hopedOutcome ?? "", b.preferredLanguage ?? "en", b.wantsScholar, b.shareRecordings, JSON.stringify(b.screening), TERMS_VERSION, newId, caseCode(), displayName, mediator?.name ?? null, mediator?.phone ?? null],
       );
       const id = rows[0].id;
       for (const [i, p] of parties.entries()) {
@@ -333,8 +344,9 @@ export function buildApp(db: pg.Pool) {
     const ownerName = owner.get(activated.owner_id)?.name ?? "A family member";
     await notify(req, [activated.owner_id], "case_active", "Your panel is ready", "Every expert accepted. Propose times for your first sitting.", `/app/cases/${caseId}`);
     for (const p of parties.rows.filter((x) => !x.is_owner)) {
-      await sms(req, p.phone, "case_active", `Patch Up: ${ownerName} has asked for a calm, guided conversation with you, with a counsellor present. See the details: ${PUBLIC_URL}/p/${partyToken(p.id)}`);
+      await sms(req, p.phone, "case_active", `Patch Up: ${ownerName} has asked for a calm, guided conversation with you, with a psychologist present. See the details: ${PUBLIC_URL}/p/${partyToken(p.id)}`);
     }
+    if (activated.mediator_phone) await panel.welcomeMediator(req, activated, activated.mediator_name, activated.mediator_phone);
   }
 
   app.post<{ Params: { id: string } }>("/cases/:id/cancel", { schema: { params: idParams } }, async (req) => {
@@ -409,7 +421,8 @@ export function buildApp(db: pg.Pool) {
       const at: Date = o.rows[0].starts_at;
       if (at.getTime() < Date.now()) throw new HttpError(409, "time_passed", "That time has passed. Propose new times.");
       // unbilled huddles need no payment, so they are ready as soon as the time is set
-      const next = s.billable ? "scheduled" : "paid";
+      // a sitting that was paid before it was moved stays paid
+      const next = s.billable && !s.was_paid ? "scheduled" : "paid";
       await db.query("UPDATE sittings SET status = $2, scheduled_at = $3 WHERE id = $1", [s.id, next, at]);
       await systemMessage(row.id, `${s.label} is set for ${ist(at)} (IST).${s.billable ? " Pay for it before it starts to open the room." : ""}`);
       const parties = await db.query("SELECT * FROM case_parties WHERE id = ANY($1::uuid[])", [s.party_ids]);
@@ -418,12 +431,15 @@ export function buildApp(db: pg.Pool) {
         await sms(req, p.phone, "sitting_scheduled", `Patch Up · ${row.display_name}: "${s.label}" is on ${ist(at)}. Join from here: ${link}`);
       }
       await notify(req, s.expert_ids, "sitting_scheduled", "Sitting confirmed", `${s.label} on ${ist(at)} IST`, `/expert/cases/${row.id}`);
+      if (row.mediator_phone && (MEDIATOR_SITTING_KINDS as readonly string[]).includes(s.kind)) {
+        await sms(req, row.mediator_phone, "sitting_scheduled", `Patch Up · ${row.display_name}: "${s.label}" is on ${ist(at)}. You're invited as the mediator. Join here: ${panel.mediatorLink(row.id, row.mediator_phone)}`);
+      }
       return { ok: true, status: next };
     },
   );
 
   // ---- sittings
-  async function joinTicket(caseRow: Record<string, any>, s: Record<string, any>, identity: string, name: string, kind: "expert" | "party") {
+  async function joinTicket(caseRow: Record<string, any>, s: Record<string, any>, identity: string, name: string, kind: string) {
     if (caseRow.status !== "active") throw new HttpError(409, "case_not_active");
     if (s.status !== "paid") throw new HttpError(409, s.status === "scheduled" ? "not_paid" : "not_ready", s.status === "scheduled" ? "This sitting is not paid yet" : "This sitting is not open");
     if (!joinWindowOpen(new Date(s.scheduled_at), s.minutes, new Date())) throw new HttpError(409, "outside_window", "The room opens 15 minutes before the start time");
@@ -630,6 +646,7 @@ export function buildApp(db: pg.Pool) {
 
   registerTrust(app, { db, svc, publicUrl: PUBLIC_URL, linkSecret: process.env.INTERNAL_SERVICE_TOKEN ?? "", access, partyContext, sms, notify, systemMessage });
   registerStall(app, { db, svc, publicUrl: PUBLIC_URL, users, sms, notify, systemMessage });
+  panel = registerPanelTools(app, { db, publicUrl: PUBLIC_URL, linkSecret: process.env.INTERNAL_SERVICE_TOKEN ?? "", access, partyContext, partyToken, joinTicket, users, sms, notify, systemMessage });
 
   return app;
 }
@@ -660,6 +677,7 @@ interface CreateCaseBody {
   scholarIds: string[];
   shareRecordings: boolean;
   acceptTerms: true;
+  mediator?: { name: string; phone: string };
 }
 
 const createCaseSchema = {
@@ -699,5 +717,6 @@ const createCaseSchema = {
     scholarIds: { type: "array", maxItems: 2, uniqueItems: true, items: { type: "string", format: "uuid" } },
     shareRecordings: { type: "boolean" },
     acceptTerms: { const: true },
+    mediator: { type: "object", additionalProperties: false, properties: { name: { type: "string", maxLength: 80 }, phone: { type: "string", maxLength: 20 } } },
   },
 };
