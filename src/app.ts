@@ -11,6 +11,7 @@ import { confirmable, joinWindowOpen, validateOptions } from "./domain/schedulin
 import { downloadUrl, uploadUrl } from "./s3.js";
 import { registerTrust } from "./trust.js";
 import { partyLinkExpired } from "./domain/trust.js";
+import { caseCode, caseName } from "./domain/naming.js";
 
 const UPLOADS = process.env.UPLOADS_BUCKET ?? "patchup-uploads";
 const TERMS_VERSION = "2026-12-27";
@@ -98,6 +99,8 @@ export function buildApp(db: pg.Pool) {
     const jointsDone = sittings.rows.filter((s) => s.kind === "joint" && s.status === "completed").length;
     return {
       id: row.id,
+      code: row.code,
+      displayName: row.display_name,
       title: row.title,
       category: row.category,
       subType: row.sub_type,
@@ -189,12 +192,14 @@ export function buildApp(db: pg.Pool) {
     }
     if (scholars.length === 2 && scholars[0]!.religion === scholars[1]!.religion) throw new HttpError(400, "same_faith_scholars", "Two scholars are only for parties of different faiths");
 
-    const caseId = await inTx(db, async (tx) => {
+    const newId = crypto.randomUUID();
+    const displayName = caseName(parties.map((p) => p.name), newId);
+    const insertCase = () => inTx(db, async (tx) => {
       const { rows } = await tx.query(
-        `INSERT INTO cases (owner_id, owner_is_party, category, sub_type, title, description, voice_note_key, since_text, hoped_outcome, preferred_language,
+        `INSERT INTO cases (id, code, display_name, owner_id, owner_is_party, category, sub_type, title, description, voice_note_key, since_text, hoped_outcome, preferred_language,
            wants_scholar, share_recordings, screening, terms_version, consent_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14, now()) RETURNING id`,
-        [c.id, b.ownerIsParty, b.category, b.subType, b.title.trim(), b.description.trim(), b.voiceNoteKey ?? null, b.sinceText ?? "", b.hopedOutcome ?? "", b.preferredLanguage ?? "en", b.wantsScholar, b.shareRecordings, JSON.stringify(b.screening), TERMS_VERSION],
+         VALUES ($15,$16,$17,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14, now()) RETURNING id`,
+        [c.id, b.ownerIsParty, b.category, b.subType, b.title.trim(), b.description.trim(), b.voiceNoteKey ?? null, b.sinceText ?? "", b.hopedOutcome ?? "", b.preferredLanguage ?? "en", b.wantsScholar, b.shareRecordings, JSON.stringify(b.screening), TERMS_VERSION, newId, caseCode(), displayName],
       );
       const id = rows[0].id;
       for (const [i, p] of parties.entries()) {
@@ -207,14 +212,23 @@ export function buildApp(db: pg.Pool) {
       }
       return id as string;
     });
+    // a code clash is about one in a billion; try a fresh code a few times
+    let caseId = "";
+    for (let attempt = 0; !caseId; attempt++) {
+      try {
+        caseId = await insertCase();
+      } catch (err) {
+        if ((err as { code?: string; constraint?: string }).constraint !== "cases_code_idx" || attempt >= 4) throw err;
+      }
+    }
     await systemMessage(caseId, "Case registered. Your panel has been invited and usually replies within a day.");
     const invited = [psych, ...scholars] as UserRow[];
     await Promise.all([
-      notify(req, invited.map((e) => e.id), "case_invite", "New case invitation", `${b.title.trim()}: please read and accept or decline.`, `/expert/cases/${caseId}`),
+      notify(req, invited.map((e) => e.id), "case_invite", "New case invitation", `${displayName}: please read and accept or decline.`, `/expert/cases/${caseId}`),
       ...invited.map((e) => sms(req, e.phone, "case_invite", "Patch Up: you have a new case invitation. Open the app to read it and accept or decline.")),
     ]);
     reply.code(201);
-    return { id: caseId };
+    return { id: caseId, code: (await db.query("SELECT code FROM cases WHERE id = $1", [caseId])).rows[0].code, displayName };
   });
 
   app.get("/cases", async (req) => {
@@ -222,7 +236,7 @@ export function buildApp(db: pg.Pool) {
     const { rows } =
       c.role === "user"
         ? await db.query(
-            `SELECT c.id, c.title, c.category, c.status, c.outcome, c.created_at, c.deadline_at,
+            `SELECT c.id, c.code, c.display_name, c.title, c.category, c.status, c.outcome, c.created_at, c.deadline_at,
                (SELECT min(scheduled_at) FROM sittings s WHERE s.case_id = c.id AND s.status IN ('scheduled','paid') AND s.scheduled_at > now() - interval '2 hours') AS next_at,
                (SELECT count(*)::int FROM sittings s WHERE s.case_id = c.id AND s.status = 'completed') AS done,
                (SELECT count(*)::int FROM sittings s WHERE s.case_id = c.id) AS total
@@ -230,7 +244,7 @@ export function buildApp(db: pg.Pool) {
             [c.id],
           )
         : await db.query(
-            `SELECT c.id, c.title, c.category, c.status, c.outcome, c.created_at, c.deadline_at, e.status AS my_status, e.is_free,
+            `SELECT c.id, c.code, c.display_name, c.title, c.category, c.status, c.outcome, c.created_at, c.deadline_at, e.status AS my_status, e.is_free,
                (SELECT min(scheduled_at) FROM sittings s WHERE s.case_id = c.id AND $1 = ANY(s.expert_ids) AND s.status IN ('scheduled','paid') AND s.scheduled_at > now() - interval '2 hours') AS next_at,
                (SELECT count(*)::int FROM sittings s JOIN slot_options o ON o.sitting_id = s.id WHERE s.case_id = c.id AND s.status = 'proposing' AND $1 = ANY(s.expert_ids)
                   AND NOT EXISTS (SELECT 1 FROM slot_picks p JOIN slot_options o2 ON o2.id = p.option_id WHERE o2.sitting_id = s.id AND p.expert_id = $1)) AS needs_pick
@@ -286,7 +300,7 @@ export function buildApp(db: pg.Pool) {
         await tx.query("UPDATE case_experts SET status = 'replaced' WHERE case_id = $1 AND expert_id = $2", [row.id, req.body.oldExpertId]);
         await tx.query("INSERT INTO case_experts (case_id, expert_id, kind, religion, name, rate_paise) VALUES ($1,$2,$3,$4,$5,$6)", [row.id, n.id, n.role, n.role === "scholar" ? n.religion : null, n.name ?? "Expert", n.rate_paise ?? 100]);
       });
-      await notify(req, [n.id], "case_invite", "New case invitation", `${row.title}: please read and accept or decline.`, `/expert/cases/${row.id}`);
+      await notify(req, [n.id], "case_invite", "New case invitation", `${row.display_name}: please read and accept or decline.`, `/expert/cases/${row.id}`);
       await sms(req, n.phone, "case_invite", "Patch Up: you have a new case invitation. Open the app to read it and accept or decline.");
       return { ok: true };
     },
@@ -397,7 +411,7 @@ export function buildApp(db: pg.Pool) {
       const parties = await db.query("SELECT * FROM case_parties WHERE id = ANY($1::uuid[])", [s.party_ids]);
       for (const p of parties.rows) {
         const link = p.is_owner ? `${PUBLIC_URL}/app/cases/${row.id}` : `${PUBLIC_URL}/p/${partyToken(p.id)}`;
-        await sms(req, p.phone, "sitting_scheduled", `Patch Up: "${s.label}" is on ${ist(at)}. Join from here: ${link}`);
+        await sms(req, p.phone, "sitting_scheduled", `Patch Up · ${row.display_name}: "${s.label}" is on ${ist(at)}. Join from here: ${link}`);
       }
       await notify(req, s.expert_ids, "sitting_scheduled", "Sitting confirmed", `${s.label} on ${ist(at)} IST`, `/expert/cases/${row.id}`);
       return { ok: true, status: next };
@@ -485,7 +499,7 @@ export function buildApp(db: pg.Pool) {
       await internalCall(svc.payment, "/internal/cases/close", { body: { caseId: row.id } });
       await internalCall(svc.identity, "/internal/experts/case-closed", { body: { caseId: row.id, outcome: req.body.outcome, experts: experts.rows.map((e) => ({ id: e.expert_id, noShows: e.no_shows })) } });
       await systemMessage(row.id, "The case is closed. Any unused amount has been refunded.");
-      await notify(req, experts.rows.map((e) => e.expert_id), "case_closed", "Case closed", `${row.title} was closed by the family.`, `/expert/cases/${row.id}`);
+      await notify(req, experts.rows.map((e) => e.expert_id), "case_closed", "Case closed", `${row.display_name} was closed by the family.`, `/expert/cases/${row.id}`);
       return { ok: true };
     },
   );
@@ -511,7 +525,7 @@ export function buildApp(db: pg.Pool) {
     ]);
     return {
       party: { id: party.id, name: party.name, relation: party.relation },
-      case: { title: row.title, category: row.category, subType: row.sub_type, description: row.description, status: row.status, deadlineAt: row.deadline_at, registeredBy: owner.get(row.owner_id)?.name ?? "A family member" },
+      case: { code: row.code, displayName: row.display_name, title: row.title, category: row.category, subType: row.sub_type, description: row.description, status: row.status, deadlineAt: row.deadline_at, registeredBy: owner.get(row.owner_id)?.name ?? "A family member" },
       parties: parties.rows,
       experts: experts.rows.map((e) => ({ kind: e.kind, name: e.name, religion: e.religion })),
       sittings: sittings.rows.map((s) => ({ id: s.id, seq: s.seq, kind: s.kind, label: s.label, minutes: s.minutes, status: s.status, scheduledAt: s.scheduled_at })),
@@ -531,7 +545,7 @@ export function buildApp(db: pg.Pool) {
     const args: unknown[] = [];
     const where = req.query.status ? `WHERE c.status = $${args.push(req.query.status)}` : "";
     const { rows } = await db.query(
-      `SELECT c.id, c.title, c.category, c.status, c.outcome, c.created_at, c.deadline_at, c.owner_id,
+      `SELECT c.id, c.code, c.display_name, c.title, c.category, c.status, c.outcome, c.created_at, c.deadline_at, c.owner_id,
          (SELECT count(*)::int FROM sittings s WHERE s.case_id = c.id AND s.status = 'completed') AS done,
          (SELECT count(*)::int FROM sittings s WHERE s.case_id = c.id) AS total,
          (SELECT string_agg(name, ', ') FROM case_experts e WHERE e.case_id = c.id AND e.status IN ('invited','accepted')) AS panel

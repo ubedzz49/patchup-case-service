@@ -166,7 +166,7 @@ export function registerTrust(app: FastifyInstance, d: TrustDeps) {
     requireAdmin(req);
     const status = req.query.status ?? "open";
     const { rows } = await db.query(
-      `SELECT r.*, c.title AS case_title, c.status AS case_status FROM reports r JOIN cases c ON c.id = r.case_id
+      `SELECT r.*, c.display_name AS case_title, c.code AS case_code, c.status AS case_status FROM reports r JOIN cases c ON c.id = r.case_id
        WHERE r.status = $1 ORDER BY r.created_at ASC LIMIT 200`,
       [status],
     );
@@ -180,7 +180,7 @@ export function registerTrust(app: FastifyInstance, d: TrustDeps) {
     const label = (r: any, kind: string, id: string) => (kind === "user" ? names.get(`${r.case_id}:user`) : names.get(`${r.case_id}:expert:${id}`)) ?? kind;
     return {
       reports: rows.map((r) => ({
-        id: r.id, caseId: r.case_id, caseTitle: r.case_title, caseStatus: r.case_status, reason: r.reason, details: r.details, source: r.source, status: r.status,
+        id: r.id, caseId: r.case_id, caseCode: r.case_code, caseTitle: r.case_title, caseStatus: r.case_status, reason: r.reason, details: r.details, source: r.source, status: r.status,
         reporter: { kind: r.reporter_kind, id: r.reporter_id, name: label(r, r.reporter_kind, r.reporter_id) },
         against: { kind: r.against_kind, id: r.against_id, name: label(r, r.against_kind, r.against_id) },
         adminNote: r.admin_note, createdAt: r.created_at, resolvedAt: r.resolved_at,
@@ -235,19 +235,19 @@ export function registerTrust(app: FastifyInstance, d: TrustDeps) {
     await d.systemMessage(cs.id, "This case was closed because the conduct terms were broken. As agreed in the terms, there is no refund.");
     const link = `${d.publicUrl}/t/${transcriptToken(cs.id, d.linkSecret)}`;
     const parties = await db.query("SELECT phone FROM case_parties WHERE case_id = $1", [cs.id]);
-    for (const p of parties.rows) await d.sms(req, p.phone, "conduct_closed", `Patch Up: the case "${cs.title}" was closed after a conduct review. You can read the conversation here: ${link}`);
-    await d.notify(req, [cs.owner_id, ...experts.rows.map((e) => e.expert_id)], "case_closed", "Case closed after review", cs.title, `/app/cases/${cs.id}`);
+    for (const p of parties.rows) await d.sms(req, p.phone, "conduct_closed", `Patch Up: "${cs.display_name}" was closed after a conduct review. You can read the conversation here: ${link}`);
+    await d.notify(req, [cs.owner_id, ...experts.rows.map((e) => e.expert_id)], "case_closed", "Case closed after review", cs.display_name, `/app/cases/${cs.id}`);
   }
 
   // ---- transcript link sent after a conduct closure (no account needed)
   app.get<{ Params: { token: string } }>("/public/transcript/:token", async (req) => {
     const caseId = caseFromTranscriptToken(req.params.token, d.linkSecret);
     if (!caseId) throw new HttpError(404, "invalid_link");
-    const cs = (await db.query("SELECT id, title, outcome, closed_at FROM cases WHERE id = $1", [caseId])).rows[0];
+    const cs = (await db.query("SELECT id, title, display_name, code, outcome, closed_at FROM cases WHERE id = $1", [caseId])).rows[0];
     if (!cs || cs.outcome !== "violation") throw new HttpError(404, "invalid_link");
     if (Date.now() - new Date(cs.closed_at).getTime() > TRANSCRIPT_DAYS * 86_400_000) throw new HttpError(410, "expired", "This link has expired");
     const m = await db.query("SELECT sender_kind, sender_name, body, created_at FROM messages WHERE case_id = $1 ORDER BY id", [caseId]);
-    return { case: { title: cs.title, closedAt: cs.closed_at }, messages: m.rows };
+    return { case: { title: cs.display_name, code: cs.code, closedAt: cs.closed_at }, messages: m.rows };
   });
 
   // ---- recordings: panel and admin always; the family and parties only if the family chose to share
