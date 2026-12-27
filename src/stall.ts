@@ -3,6 +3,7 @@ import type pg from "pg";
 import { HttpError, requireAdmin, requireInternal } from "./http/auth.js";
 import { internalCall } from "./http/internal-client.js";
 import { inTx } from "./db/pool.js";
+import { msg } from "./domain/messages.js";
 import { deadlineAction } from "./domain/panel.js";
 import { autoForfeitDue, canExtend, classifyStall, CONTACT_WINDOW_DAYS, EXTENSION_DAYS } from "./domain/stall.js";
 
@@ -46,8 +47,10 @@ export function registerStall(app: FastifyInstance, d: StallDeps) {
     const why = o.silent ? "We couldn't reach you for a week, so as" : "Our team has closed it, and as";
     await d.systemMessage(cs.id, o.refund ? "The 30 days are over, so this case is now closed. Anything paid for sittings that didn't happen has been refunded." : `This case is now closed. ${why} the terms say, sittings that were paid but not held aren't refunded.`);
     const phone = await ownerPhone(cs.owner_id);
-    if (phone) await d.sms(req, phone, "case_expired", o.refund ? `Patch Up: "${cs.display_name}" has reached the end of its 30 days and is now closed. Anything unused has been refunded.` : `Patch Up: "${cs.display_name}" is now closed. ${why} the terms say, paid sittings that weren't held aren't refunded.`);
-    await d.notify(req, [cs.owner_id, ...experts.rows.map((e) => e.expert_id)], "case_closed", "Case closed: time ran out", cs.display_name, `/app/cases/${cs.id}`);
+    const lang = cs.preferred_language;
+    if (phone) await d.sms(req, phone, "case_expired", msg(lang, o.refund ? "expired_refund" : o.silent ? "expired_silent" : "expired_team", { case: cs.display_name }));
+    await d.notify(req, [cs.owner_id], "case_closed", msg(lang, "n_closed_time_t"), cs.display_name, `/app/cases/${cs.id}`);
+    await d.notify(req, experts.rows.map((e) => e.expert_id), "case_closed", "Case closed: time ran out", cs.display_name, `/expert/cases/${cs.id}`);
     return true;
   }
 
@@ -57,8 +60,8 @@ export function registerStall(app: FastifyInstance, d: StallDeps) {
     if (!r.rows[0]) return;
     await d.systemMessage(cs.id, `The 30 days are over and some sittings never happened, so this case is paused. Our team will call you to decide the next step together. If we can't reach you within ${CONTACT_WINDOW_DAYS} days, the case closes without a refund for paid sittings that weren't held.`);
     const phone = await ownerPhone(cs.owner_id);
-    if (phone) await d.sms(req, phone, "case_stalled", `Patch Up: the 30 days for "${cs.display_name}" are over and some sittings are still pending. Our team will call you soon. Please pick up so we can decide the next step together.`);
-    await d.notify(req, [cs.owner_id], "case_stalled", "Your case is paused", "Our team will call you to decide the next step.", `/app/cases/${cs.id}`);
+    if (phone) await d.sms(req, phone, "case_stalled", msg(cs.preferred_language, "stalled", { case: cs.display_name }));
+    await d.notify(req, [cs.owner_id], "case_stalled", msg(cs.preferred_language, "n_stalled_t"), msg(cs.preferred_language, "n_stalled_b"), `/app/cases/${cs.id}`);
   }
 
   // runs every few minutes: 7- and 2-day reminders, then the day-30 rule, then the 7-day follow-up rule
@@ -72,9 +75,9 @@ export function registerStall(app: FastifyInstance, d: StallDeps) {
       if (act.kind === "alert") {
         await db.query("UPDATE cases SET alerts_sent = array_append(alerts_sent, $2) WHERE id = $1", [cs.id, `d${act.days}`]);
         const phone = await ownerPhone(cs.owner_id);
-        const msg = `${act.days} days left for "${cs.display_name}". Propose times for the sittings still pending so nothing is missed.`;
-        if (phone) await d.sms(req, phone, "deadline_alert", `Patch Up: ${msg}`);
-        await d.notify(req, [cs.owner_id], "deadline_alert", `${act.days} days left`, msg, `/app/cases/${cs.id}`);
+        const text = msg(cs.preferred_language, "deadline", { days: act.days, case: cs.display_name });
+        if (phone) await d.sms(req, phone, "deadline_alert", `Patch Up: ${text}`);
+        await d.notify(req, [cs.owner_id], "deadline_alert", msg(cs.preferred_language, "n_deadline_t", { days: act.days }), text, `/app/cases/${cs.id}`);
         out.alerts++;
         continue;
       }
@@ -178,8 +181,8 @@ export function registerStall(app: FastifyInstance, d: StallDeps) {
     );
     await d.systemMessage(cs.id, `Good news: our team has given this case ${EXTENSION_DAYS} more days. Propose times for the sittings still pending.`);
     const phone = await ownerPhone(cs.owner_id);
-    if (phone) await d.sms(req, phone, "case_extended", `Patch Up: "${cs.display_name}" has ${EXTENSION_DAYS} more days. Propose times for the sittings still pending.`);
-    await d.notify(req, [cs.owner_id], "case_extended", `${EXTENSION_DAYS} more days`, cs.display_name, `/app/cases/${cs.id}`);
+    if (phone) await d.sms(req, phone, "case_extended", msg(cs.preferred_language, "extended", { case: cs.display_name, days: EXTENSION_DAYS }));
+    await d.notify(req, [cs.owner_id], "case_extended", msg(cs.preferred_language, "n_extended_t", { days: EXTENSION_DAYS }), cs.display_name, `/app/cases/${cs.id}`);
     return { ok: true };
   });
 

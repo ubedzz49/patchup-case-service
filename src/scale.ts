@@ -118,7 +118,7 @@ export function registerScale(app: FastifyInstance, d: ScaleDeps) {
            EXISTS (SELECT 1 FROM sittings s WHERE s.case_id = c.id AND s.kind = 'joint' AND s.status = 'completed') AS joint
          FROM cases c`,
       ),
-      db.query("SELECT language, count(*)::int AS n FROM case_parties GROUP BY language ORDER BY n DESC"),
+      db.query("SELECT preferred_language AS language, count(*)::int AS n FROM cases GROUP BY preferred_language ORDER BY n DESC"),
       db.query(
         `SELECT kind, count(*)::int AS requested, count(*) FILTER (WHERE status = 'done')::int AS done,
            (SELECT count(*)::int FROM cases WHERE intake_callback_id IS NOT NULL) AS linked
@@ -176,7 +176,7 @@ export function registerScale(app: FastifyInstance, d: ScaleDeps) {
       ],
       dropOff: stops,
       byCategory: [...byCategory.values()].map((b) => ({ ...b, resolutionRate: rate(b.resolved + b.partly, b.closed) })).sort((a, b) => b.registered - a.registered),
-      languages: langs.rows.map((l) => ({ language: l.language, people: l.n })),
+      languages: langs.rows.map((l) => ({ language: l.language, cases: l.n })),
       calls: calls.rows.map((c) => ({ kind: c.kind, requested: c.requested, done: c.done, linkedCases: c.linked })),
     };
   });

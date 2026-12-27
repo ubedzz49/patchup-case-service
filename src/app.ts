@@ -17,6 +17,8 @@ import { MEDIATOR_SITTING_KINDS, mediatorProblem } from "./domain/panel.js";
 import { registerPanelTools } from "./panel-tools.js";
 import { registerCallbacks } from "./callbacks.js";
 import { registerScale } from "./scale.js";
+import { msg, siteLang, when } from "./domain/messages.js";
+import { TOGETHER_OUTCOMES, MENDED_OUTCOMES, topPartners, type Partner } from "./domain/together.js";
 
 const UPLOADS = process.env.UPLOADS_BUCKET ?? "patchup-uploads";
 const TERMS_VERSION = "2026-12-27";
@@ -189,8 +191,13 @@ export function buildApp(db: pg.Pool) {
     if (b.voiceNoteKey && !b.voiceNoteKey.startsWith(`voice-notes/${c.id}/`)) throw new HttpError(400, "invalid_voice_note");
     const scholarIds = b.wantsScholar ? b.scholarIds : [];
     if (b.wantsScholar && (scholarIds.length < 1 || scholarIds.length > 2)) throw new HttpError(400, "scholar_required", "Choose one scholar, or two when the family follows different faiths");
+    // the panel is the family's choice: a psychologist, a scholar, or both, but never nobody
+    const psychologistId = b.psychologistId ?? null;
+    if (!psychologistId && scholarIds.length === 0) throw new HttpError(400, "expert_required", "Choose at least one expert: a psychologist, a scholar, or both");
+    // the case runs in the language the person registering it uses the app in
+    const caseLang = siteLang(b.preferredLanguage);
 
-    const people = await users([c.id, b.psychologistId, ...scholarIds]);
+    const people = await users([c.id, ...(psychologistId ? [psychologistId] : []), ...scholarIds]);
     const owner = people.get(c.id);
     if (!owner?.name) throw new HttpError(409, "profile_incomplete", "Finish your profile first");
     const parties = b.parties.map((p, i) => ({ ...p, phone: b.ownerIsParty && i === 0 ? owner.phone : p.phone.replace(/[^\d]/g, "").slice(-10) }));
@@ -202,8 +209,8 @@ export function buildApp(db: pg.Pool) {
       if (problem) throw new HttpError(400, "invalid_mediator", problem);
     }
 
-    const psych = people.get(b.psychologistId);
-    if (!psych || psych.role !== "psychologist" || psych.verification !== "approved" || psych.status !== "active") throw new HttpError(400, "invalid_psychologist");
+    const psych = psychologistId ? people.get(psychologistId) : null;
+    if (psychologistId && (!psych || psych.role !== "psychologist" || psych.verification !== "approved" || psych.status !== "active")) throw new HttpError(400, "invalid_psychologist");
     const scholars = scholarIds.map((id) => people.get(id));
     for (const s of scholars) {
       if (!s || s.role !== "scholar" || s.verification !== "approved" || s.status !== "active") throw new HttpError(400, "invalid_scholar");
@@ -220,7 +227,7 @@ export function buildApp(db: pg.Pool) {
         `INSERT INTO cases (id, code, display_name, owner_id, owner_is_party, category, sub_type, title, description, voice_note_key, since_text, hoped_outcome, preferred_language,
            wants_scholar, share_recordings, screening, terms_version, consent_at, mediator_name, mediator_phone)
          VALUES ($15,$16,$17,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14, now(), $18, $19) RETURNING id`,
-        [c.id, b.ownerIsParty, b.category, b.subType, b.title.trim(), b.description.trim(), b.voiceNoteKey ?? null, b.sinceText ?? "", b.hopedOutcome ?? "", b.preferredLanguage ?? "en", b.wantsScholar, b.shareRecordings, JSON.stringify(b.screening), TERMS_VERSION, newId, caseCode(), displayName, mediator?.name ?? null, mediator?.phone ?? null],
+        [c.id, b.ownerIsParty, b.category, b.subType, b.title.trim(), b.description.trim(), b.voiceNoteKey ?? null, b.sinceText ?? "", b.hopedOutcome ?? "", caseLang, b.wantsScholar, b.shareRecordings, JSON.stringify(b.screening), TERMS_VERSION, newId, caseCode(), displayName, mediator?.name ?? null, mediator?.phone ?? null],
       );
       const id = rows[0].id;
       if (intakeId) {
@@ -229,10 +236,10 @@ export function buildApp(db: pg.Pool) {
       }
       for (const [i, p] of parties.entries()) {
         await tx.query("INSERT INTO case_parties (case_id, ordinal, name, relation, phone, language, religion, is_owner) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)", [
-          id, i + 1, p.name.trim(), p.relation.trim(), p.phone, p.language ?? "en", p.religion ?? null, b.ownerIsParty && i === 0,
+          id, i + 1, p.name.trim(), p.relation.trim(), p.phone, caseLang, p.religion ?? null, b.ownerIsParty && i === 0,
         ]);
       }
-      for (const e of [psych, ...scholars] as UserRow[]) {
+      for (const e of [...(psych ? [psych] : []), ...scholars] as UserRow[]) {
         await tx.query("INSERT INTO case_experts (case_id, expert_id, kind, religion, name, rate_paise) VALUES ($1,$2,$3,$4,$5,$6)", [id, e.id, e.role, e.role === "scholar" ? e.religion : null, e.name ?? "Expert", e.rate_paise ?? 100]);
       }
       return id as string;
@@ -247,7 +254,7 @@ export function buildApp(db: pg.Pool) {
       }
     }
     await systemMessage(caseId, "Case registered. Your panel has been invited and usually replies within a day.");
-    const invited = [psych, ...scholars] as UserRow[];
+    const invited = [...(psych ? [psych] : []), ...scholars] as UserRow[];
     await Promise.all([
       notify(req, invited.map((e) => e.id), "case_invite", "New case invitation", `${displayName}: please read and accept or decline.`, `/expert/cases/${caseId}`),
       ...invited.map((e) => sms(req, e.phone, "case_invite", "Patch Up: you have a new case invitation. Open the app to read it and accept or decline.")),
@@ -301,7 +308,7 @@ export function buildApp(db: pg.Pool) {
         await db.query("UPDATE case_experts SET status = 'declined', responded_at = now() WHERE case_id = $1 AND expert_id = $2", [row.id, c.id]);
         const e = await db.query("SELECT name, kind FROM case_experts WHERE case_id = $1 AND expert_id = $2", [row.id, c.id]);
         await systemMessage(row.id, `${e.rows[0].name} can't take this case. Please choose another ${e.rows[0].kind}.`);
-        await notify(req, [row.owner_id], "expert_declined", "Please choose another expert", `${e.rows[0].name} can't take your case.`, `/app/cases/${row.id}`);
+        await notify(req, [row.owner_id], "expert_declined", msg(row.preferred_language, "n_declined_t"), msg(row.preferred_language, "n_declined_b", { name: e.rows[0].name }), `/app/cases/${row.id}`);
       }
       await maybeActivate(req, row.id);
       return { ok: true };
@@ -341,7 +348,7 @@ export function buildApp(db: pg.Pool) {
       const parties = await tx.query("SELECT id, religion, name FROM case_parties WHERE case_id = $1 ORDER BY ordinal", [caseId]);
       const psych = ex.rows.find((e) => e.kind === "psychologist");
       const scholars = ex.rows.filter((e) => e.kind === "scholar").map((e) => ({ id: e.expert_id, religion: e.religion, name: e.name }));
-      const plan = buildPlan(parties.rows, { id: psych.expert_id, name: psych.name }, scholars);
+      const plan = buildPlan(parties.rows, psych ? { id: psych.expert_id, name: psych.name } : null, scholars);
       for (const s of plan) {
         await tx.query("INSERT INTO sittings (case_id, seq, kind, label, party_ids, expert_ids, minutes, billable) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)", [caseId, s.seq, s.kind, s.label, s.partyIds, s.expertIds, s.minutes, s.billable]);
       }
@@ -352,9 +359,10 @@ export function buildApp(db: pg.Pool) {
     await systemMessage(caseId, "Your panel is ready. Propose times for the first sitting below. All sittings happen within 30 days.");
     const [parties, owner] = await Promise.all([db.query("SELECT * FROM case_parties WHERE case_id = $1 ORDER BY ordinal", [caseId]), users([activated.owner_id])]);
     const ownerName = owner.get(activated.owner_id)?.name ?? "A family member";
-    await notify(req, [activated.owner_id], "case_active", "Your panel is ready", "Every expert accepted. Propose times for your first sitting.", `/app/cases/${caseId}`);
+    const lang = activated.preferred_language;
+    await notify(req, [activated.owner_id], "case_active", msg(lang, "n_active_t"), msg(lang, "n_active_b"), `/app/cases/${caseId}`);
     for (const p of parties.rows.filter((x) => !x.is_owner)) {
-      await sms(req, p.phone, "case_active", `Patch Up: ${ownerName} has asked for a calm, guided conversation with you, with a psychologist present. See the details: ${PUBLIC_URL}/p/${partyToken(p.id)}`);
+      await sms(req, p.phone, "case_active", msg(lang, "invite_party", { owner: ownerName, link: `${PUBLIC_URL}/p/${partyToken(p.id)}` }));
     }
     if (activated.mediator_phone) await panel.welcomeMediator(req, activated, activated.mediator_name, activated.mediator_phone);
   }
@@ -411,7 +419,7 @@ export function buildApp(db: pg.Pool) {
         // only options that belong to this sitting are kept
         await tx.query("INSERT INTO slot_picks (option_id, expert_id) SELECT id, $2 FROM slot_options WHERE sitting_id = $3 AND id = ANY($1::uuid[])", [req.body.optionIds, c.id, s.id]);
       });
-      await notify(req, [row.owner_id], "times_picked", "An expert picked times", `${s.label}: confirm a time once every expert has picked.`, `/app/cases/${row.id}`);
+      await notify(req, [row.owner_id], "times_picked", msg(row.preferred_language, "n_picked_t"), msg(row.preferred_language, "n_picked_b", { label: s.label }), `/app/cases/${row.id}`);
       return { ok: true };
     },
   );
@@ -438,11 +446,11 @@ export function buildApp(db: pg.Pool) {
       const parties = await db.query("SELECT * FROM case_parties WHERE id = ANY($1::uuid[])", [s.party_ids]);
       for (const p of parties.rows) {
         const link = p.is_owner ? `${PUBLIC_URL}/app/cases/${row.id}` : `${PUBLIC_URL}/p/${partyToken(p.id)}`;
-        await sms(req, p.phone, "sitting_scheduled", `Patch Up · ${row.display_name}: "${s.label}" is on ${ist(at)}. Join from here: ${link}`);
+        await sms(req, p.phone, "sitting_scheduled", msg(row.preferred_language, "sitting_scheduled", { case: row.display_name, label: s.label, when: when(at, row.preferred_language), link }));
       }
       await notify(req, s.expert_ids, "sitting_scheduled", "Sitting confirmed", `${s.label} on ${ist(at)} IST`, `/expert/cases/${row.id}`);
       if (row.mediator_phone && (MEDIATOR_SITTING_KINDS as readonly string[]).includes(s.kind)) {
-        await sms(req, row.mediator_phone, "sitting_scheduled", `Patch Up · ${row.display_name}: "${s.label}" is on ${ist(at)}. You're invited as the mediator. Join here: ${panel.mediatorLink(row.id, row.mediator_phone)}`);
+        await sms(req, row.mediator_phone, "sitting_scheduled", msg(row.preferred_language, "mediator_sitting", { case: row.display_name, label: s.label, when: when(at, row.preferred_language), link: panel.mediatorLink(row.id, row.mediator_phone) }));
       }
       return { ok: true, status: next };
     },
@@ -555,7 +563,7 @@ export function buildApp(db: pg.Pool) {
     ]);
     return {
       party: { id: party.id, name: party.name, relation: party.relation },
-      case: { code: row.code, displayName: row.display_name, title: row.title, category: row.category, subType: row.sub_type, description: row.description, status: row.status, deadlineAt: row.deadline_at, registeredBy: owner.get(row.owner_id)?.name ?? "A family member" },
+      case: { code: row.code, displayName: row.display_name, title: row.title, category: row.category, subType: row.sub_type, description: row.description, status: row.status, deadlineAt: row.deadline_at, language: row.preferred_language, registeredBy: owner.get(row.owner_id)?.name ?? "A family member" },
       parties: parties.rows,
       experts: experts.rows.map((e) => ({ kind: e.kind, name: e.name, religion: e.religion })),
       sittings: sittings.rows.map((s) => ({ id: s.id, seq: s.seq, kind: s.kind, label: s.label, minutes: s.minutes, status: s.status, scheduledAt: s.scheduled_at })),
@@ -673,6 +681,22 @@ export function buildApp(db: pg.Pool) {
   panel = registerPanelTools(app, { db, publicUrl: PUBLIC_URL, linkSecret: process.env.INTERNAL_SERVICE_TOKEN ?? "", access, partyContext, partyToken, joinTicket, users, sms, notify, systemMessage });
   registerScale(app, { db, svc, access });
 
+  // "Resolved together": the experts someone has finished cases with, as numbers only. Public, like
+  // testimonials: families see it on profiles while choosing a panel
+  app.get<{ Params: { expertId: string } }>("/public/together/:expertId", { schema: { params: { type: "object", properties: { expertId: { type: "string", format: "uuid" } } } } }, async (req) => {
+    const { rows } = await db.query(
+      `SELECT o.expert_id AS id, max(o.name) AS name, max(o.kind) AS kind, count(*)::int AS cases,
+         count(*) FILTER (WHERE c.outcome = ANY($3))::int AS mended
+       FROM case_experts me
+       JOIN case_experts o ON o.case_id = me.case_id AND o.expert_id <> me.expert_id AND o.status = 'accepted'
+       JOIN cases c ON c.id = me.case_id
+       WHERE me.expert_id = $1 AND me.status = 'accepted' AND c.status = 'closed' AND c.outcome = ANY($2)
+       GROUP BY o.expert_id`,
+      [req.params.expertId, TOGETHER_OUTCOMES, MENDED_OUTCOMES],
+    );
+    return { partners: rows as Partner[], top: topPartners(rows as Partner[]) };
+  });
+
   return app;
 }
 
@@ -698,7 +722,7 @@ interface CreateCaseBody {
   preferredLanguage?: string;
   parties: { name: string; relation: string; phone: string; language?: string; religion?: string }[];
   wantsScholar: boolean;
-  psychologistId: string;
+  psychologistId?: string | null;
   scholarIds: string[];
   shareRecordings: boolean;
   acceptTerms: true;
@@ -707,7 +731,7 @@ interface CreateCaseBody {
 
 const createCaseSchema = {
   type: "object",
-  required: ["screening", "ownerIsParty", "category", "subType", "title", "description", "parties", "wantsScholar", "psychologistId", "scholarIds", "shareRecordings", "acceptTerms"],
+  required: ["screening", "ownerIsParty", "category", "subType", "title", "description", "parties", "wantsScholar", "scholarIds", "shareRecordings", "acceptTerms"],
   additionalProperties: false,
   properties: {
     screening: screeningSchema,
@@ -738,7 +762,7 @@ const createCaseSchema = {
       },
     },
     wantsScholar: { type: "boolean" },
-    psychologistId: { type: "string", format: "uuid" },
+    psychologistId: { type: ["string", "null"], format: "uuid" },
     scholarIds: { type: "array", maxItems: 2, uniqueItems: true, items: { type: "string", format: "uuid" } },
     shareRecordings: { type: "boolean" },
     acceptTerms: { const: true },

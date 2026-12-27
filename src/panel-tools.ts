@@ -7,6 +7,7 @@ import type pg from "pg";
 import { HttpError, requireAdmin, requireCaller, requireInternal, type Caller } from "./http/auth.js";
 import { inTx } from "./db/pool.js";
 import { validateOptions } from "./domain/scheduling.js";
+import { msg, timeOf, when } from "./domain/messages.js";
 import { canPublishUnderstanding, canReschedule, canWriteNote, MEDIATOR_SITTING_KINDS, mediatorProblem, reminderDue, RESCHEDULE_MIN_HOURS } from "./domain/panel.js";
 
 type Access = { kind: "owner" | "expert" | "admin"; expertStatus?: string };
@@ -133,7 +134,7 @@ export function registerPanelTools(app: FastifyInstance, d: PanelDeps) {
       );
       // homework for someone without an account reaches them by SMS
       if (party && !party.is_owner) {
-        await d.sms(req, party.phone, "homework", `Patch Up · ${row.display_name}: ${name} suggested a small step for you before the next sitting: “${body}”. See it here: ${partyLink(party, row.id)}`);
+        await d.sms(req, party.phone, "homework", msg(row.preferred_language, "homework", { case: row.display_name, name, body, link: partyLink(party, row.id) }));
       }
       reply.code(201);
       return { id: rows[0].id };
@@ -233,10 +234,10 @@ export function registerPanelTools(app: FastifyInstance, d: PanelDeps) {
     const r = await db.query("UPDATE understanding_notes SET published_at = now() WHERE case_id = $1 AND published_at IS NULL RETURNING written_by_name", [row.id]);
     if (!r.rows[0]) throw new HttpError(409, "nothing_to_publish", "Write the note first, or it is already shared");
     await d.systemMessage(row.id, `${r.rows[0].written_by_name} shared an understanding note with the family. Please read it and acknowledge it.`);
-    await d.notify(req, [row.owner_id], "understanding", "Your understanding note is ready", "Please read it and acknowledge it.", `/app/cases/${row.id}`);
+    await d.notify(req, [row.owner_id], "understanding", msg(row.preferred_language, "n_understanding_t"), msg(row.preferred_language, "n_understanding_b"), `/app/cases/${row.id}`);
     const parties = await db.query("SELECT * FROM case_parties WHERE case_id = $1 AND NOT is_owner", [row.id]);
     for (const p of parties.rows) {
-      await d.sms(req, p.phone, "understanding", `Patch Up · ${row.display_name}: your panel wrote down what you have understood together. Please read it and acknowledge it: ${partyLink(p, row.id)}`);
+      await d.sms(req, p.phone, "understanding", msg(row.preferred_language, "understanding", { case: row.display_name, link: partyLink(p, row.id) }));
     }
     return { ok: true };
   });
@@ -337,7 +338,7 @@ export function registerPanelTools(app: FastifyInstance, d: PanelDeps) {
 
   async function welcomeMediator(req: FastifyRequest, row: Record<string, any>, name: string, phone: string) {
     const owner = (await d.users([row.owner_id])).get(row.owner_id);
-    await d.sms(req, phone, "mediator_added", `Patch Up: ${owner?.name ?? "A family member"} has asked you, ${first(name)}, to sit in as a trusted mediator in their family's sittings. You'll get a message before each one. Details: ${mediatorLink(row.id, phone)}`);
+    await d.sms(req, phone, "mediator_added", msg(row.preferred_language, "mediator_added", { owner: owner?.name ?? "Patch Up", first: first(name), link: mediatorLink(row.id, phone) }));
   }
 
   async function mediatorContext(token: string) {
@@ -360,7 +361,7 @@ export function registerPanelTools(app: FastifyInstance, d: PanelDeps) {
     ]);
     return {
       mediator: { name: row.mediator_name },
-      case: { code: row.code, displayName: row.display_name, title: row.title, category: row.category, status: row.status, deadlineAt: row.deadline_at, registeredBy: owner.get(row.owner_id)?.name ?? "A family member" },
+      case: { code: row.code, displayName: row.display_name, title: row.title, category: row.category, status: row.status, deadlineAt: row.deadline_at, language: row.preferred_language, registeredBy: owner.get(row.owner_id)?.name ?? "A family member" },
       parties: parties.rows,
       experts: experts.rows,
       sittings: sittings.rows.map((s) => ({ id: s.id, seq: s.seq, kind: s.kind, label: s.label, minutes: s.minutes, status: s.status, scheduledAt: s.scheduled_at })),
@@ -400,7 +401,7 @@ export function registerPanelTools(app: FastifyInstance, d: PanelDeps) {
       await d.systemMessage(row.id, `${s.label} (was ${ist(old)} IST) is being moved. The panel will tick the new times that suit them.${s.status === "paid" && s.billable ? " Your payment carries over." : ""}`);
       await d.notify(req, s.expert_ids, "pick_times", "A sitting is being moved", `${s.label}: the family proposed new times.`, `/expert/cases/${row.id}`);
       const parties = await db.query("SELECT * FROM case_parties WHERE id = ANY($1::uuid[]) AND NOT is_owner", [s.party_ids]);
-      for (const p of parties.rows) await d.sms(req, p.phone, "sitting_moved", `Patch Up · ${row.display_name}: "${s.label}" on ${ist(old)} is being moved. We'll message you the new time.`);
+      for (const p of parties.rows) await d.sms(req, p.phone, "sitting_moved", msg(row.preferred_language, "sitting_moved", { case: row.display_name, label: s.label, when: when(old, row.preferred_language) }));
       return { ok: true };
     },
   );
@@ -410,7 +411,7 @@ export function registerPanelTools(app: FastifyInstance, d: PanelDeps) {
     requireInternal(req);
     const now = new Date();
     const { rows } = await db.query(
-      `SELECT s.*, c.display_name, c.mediator_name, c.mediator_phone FROM sittings s JOIN cases c ON c.id = s.case_id
+      `SELECT s.*, c.display_name, c.mediator_name, c.mediator_phone, c.preferred_language FROM sittings s JOIN cases c ON c.id = s.case_id
        WHERE c.status = 'active' AND s.status IN ('scheduled','paid') AND s.scheduled_at > now() AND s.scheduled_at <= now() + interval '24 hours'
        ORDER BY s.scheduled_at LIMIT 200`,
     );
@@ -425,16 +426,19 @@ export function registerPanelTools(app: FastifyInstance, d: PanelDeps) {
       if (!claimed.rows[0]) continue;
       sent++;
       const lead = due === "24h" ? `is tomorrow at ${istTime(at)} IST` : `starts in about an hour (${istTime(at)} IST). The room opens 15 minutes before`;
-      const payNudge = s.status === "scheduled" && s.billable ? " Please pay for it in the app so the room can open." : "";
+      // the family hears it in the case's language; the experts (below) in English
+      const lang = s.preferred_language;
+      const familyText = (link: string, pay: boolean) =>
+        msg(lang, due === "24h" ? "reminder_24h" : "reminder_1h", { case: s.display_name, label: s.label, time: timeOf(at, lang), pay: pay && s.status === "scheduled" && s.billable ? msg(lang, "pay_nudge") : "", link });
       const parties = await db.query("SELECT * FROM case_parties WHERE id = ANY($1::uuid[])", [s.party_ids]);
       for (const p of parties.rows) {
-        await d.sms(req, p.phone, `reminder_${due}`, `Patch Up · ${s.display_name}: "${s.label}" ${lead}.${p.is_owner ? payNudge : ""} ${partyLink(p, s.case_id)}`);
+        await d.sms(req, p.phone, `reminder_${due}`, familyText(partyLink(p, s.case_id), p.is_owner));
       }
       const experts = await d.users(s.expert_ids);
       for (const e of experts.values()) await d.sms(req, e.phone, `reminder_${due}`, `Patch Up: "${s.label}" ${lead}.`);
       await d.notify(req, s.expert_ids, "reminder", due === "24h" ? "Sitting tomorrow" : "Sitting in an hour", `${s.label} at ${istTime(at)} IST`, `/expert/cases/${s.case_id}`);
       if (s.mediator_phone && (MEDIATOR_SITTING_KINDS as readonly string[]).includes(s.kind)) {
-        await d.sms(req, s.mediator_phone, `reminder_${due}`, `Patch Up · ${s.display_name}: "${s.label}" ${lead}. Join here: ${mediatorLink(s.case_id, s.mediator_phone)}`);
+        await d.sms(req, s.mediator_phone, `reminder_${due}`, familyText(mediatorLink(s.case_id, s.mediator_phone), false));
       }
     }
     return { sent };

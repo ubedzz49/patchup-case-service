@@ -28,6 +28,7 @@ describe("buildPlan", () => {
     expect(ones).toHaveLength(2);
     expect(ones.every((s) => s.minutes === 30 && s.expertIds.join() === "psy")).toBe(true);
     expect(plan.find((s) => s.kind === "joint")!.expertIds).toEqual(["psy"]);
+    expect(plan.some((s) => s.kind === "huddle")).toBe(false);
   });
 
   it("matches each party with the scholar of their own faith when there are two", () => {
@@ -36,6 +37,31 @@ describe("buildPlan", () => {
     expect(scholarSittings[0]).toMatchObject({ partyIds: ["a"], expertIds: ["s-muslim"] });
     expect(scholarSittings[1]).toMatchObject({ partyIds: ["b"], expertIds: ["s-hindu"] });
     expect(plan.find((s) => s.kind === "joint")!.expertIds).toEqual(["psy", "s-hindu", "s-muslim"]);
+  });
+});
+
+describe("flexible panels", () => {
+  it("has no panel prep when the psychologist is the only expert", () => {
+    const plan = buildPlan([{ ...A, name: "Sana" }, { ...B, name: "Rashid" }], { id: "psy", name: "Dr. Meera Kapoor" }, []);
+    expect(plan.some((s) => s.kind === "huddle")).toBe(false);
+    expect(plan).toHaveLength(2 + 3 + 4);
+    expect(plan.map((s) => s.label)).toContain("Sana's check-in with Dr. Meera Kapoor (psychologist)");
+    expect(plan.filter((s) => s.billable).reduce((n, s) => n + s.minutes, 0)).toBe(60 + 180 + 60);
+  });
+  it("works with only a scholar: 30 minutes each, no panel prep", () => {
+    const plan = buildPlan([A, B], null, [{ id: "sch", religion: "islam", name: "Maulana Arif" }]);
+    const ones = plan.filter((s) => s.kind === "one_on_one");
+    expect(ones.map((s) => [s.minutes, s.expertIds.join()])).toEqual([[30, "sch"], [30, "sch"]]);
+    expect(plan.some((s) => s.kind === "huddle")).toBe(false);
+    expect(plan.find((s) => s.kind === "joint")!.expertIds).toEqual(["sch"]);
+  });
+  it("keeps panel prep for two scholars without a psychologist", () => {
+    const plan = buildPlan([A, B], null, [{ id: "s-hindu", religion: "hinduism" }, { id: "s-muslim", religion: "islam" }]);
+    expect(plan.filter((s) => s.kind === "huddle")).toHaveLength(3);
+    expect(plan.filter((s) => s.kind === "one_on_one").map((s) => [s.partyIds[0], s.expertIds[0], s.minutes])).toEqual([["a", "s-muslim", 30], ["b", "s-hindu", 30]]);
+  });
+  it("refuses a panel with no experts", () => {
+    expect(() => buildPlan([A, B], null, [])).toThrow();
   });
 });
 
