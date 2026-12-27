@@ -10,6 +10,7 @@ import { buildPlan } from "./domain/plan.js";
 import { confirmable, joinWindowOpen, validateOptions } from "./domain/scheduling.js";
 import { downloadUrl, uploadUrl } from "./s3.js";
 import { registerTrust } from "./trust.js";
+import { registerStall } from "./stall.js";
 import { partyLinkExpired } from "./domain/trust.js";
 import { caseCode, caseName } from "./domain/naming.js";
 
@@ -118,6 +119,9 @@ export function buildApp(db: pg.Pool) {
       activatedAt: row.activated_at,
       deadlineAt: row.deadline_at,
       closedAt: row.closed_at,
+      stalledAt: row.stalled_at,
+      extendedAt: row.extended_at,
+      forfeited: row.forfeited,
       myRole: a.kind,
       myExpertStatus: a.expertStatus ?? null,
       myPartyId: a.kind === "owner" && ownerParty ? ownerParty.id : null,
@@ -625,6 +629,7 @@ export function buildApp(db: pg.Pool) {
   });
 
   registerTrust(app, { db, svc, publicUrl: PUBLIC_URL, linkSecret: process.env.INTERNAL_SERVICE_TOKEN ?? "", access, partyContext, sms, notify, systemMessage });
+  registerStall(app, { db, svc, publicUrl: PUBLIC_URL, users, sms, notify, systemMessage });
 
   return app;
 }
