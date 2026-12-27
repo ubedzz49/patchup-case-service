@@ -27,6 +27,16 @@ export function startSittingSweep(db: pg.Pool, everyMs = 60_000) {
   return setInterval(tick, everyMs);
 }
 
+// deadline reminders (7 and 2 days), the day-30 rule and the 7-day follow-up rule; the logic
+// lives behind /internal/deadlines/run so tests can trigger it
+export function startDeadlineSweep(everyMs = 5 * 60_000) {
+  const tick = () =>
+    internalCall<Record<string, number>>(CASE_SELF, "/internal/deadlines/run", { body: {} })
+      .then((r) => Object.values(r).some(Boolean) && logger.info(r, "deadline sweep"))
+      .catch((err) => logger.warn({ err: (err as Error).message }, "deadline sweep failed"));
+  return setInterval(tick, everyMs);
+}
+
 // recordings of closed cases are deleted RECORDING_RETENTION_HOURS (72) after the last meeting
 // unless a report is open; the rule lives behind /internal/retention/run so tests can trigger it
 export function startRetentionSweep(everyMs = 10 * 60_000) {

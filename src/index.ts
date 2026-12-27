@@ -2,7 +2,7 @@ import { buildApp } from "./app.js";
 import { buildDbPool } from "./db/pool.js";
 import { runMigrations } from "./db/migrate.js";
 import { logger } from "./logger.js";
-import { startRetentionSweep, startSittingSweep } from "./sweep.js";
+import { startDeadlineSweep, startRetentionSweep, startSittingSweep } from "./sweep.js";
 
 if (!process.env.INTERNAL_SERVICE_TOKEN) {
   logger.fatal("INTERNAL_SERVICE_TOKEN is not set, refusing to start");
@@ -14,3 +14,4 @@ const app = buildApp(db);
 await app.listen({ host: "0.0.0.0", port: Number(process.env.PORT ?? 4001) });
 startSittingSweep(db);
 startRetentionSweep();
+startDeadlineSweep();
