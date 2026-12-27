@@ -442,7 +442,18 @@ export function buildApp(db: pg.Pool) {
       // a sitting that was paid before it was moved stays paid
       const next = s.billable && !s.was_paid ? "scheduled" : "paid";
       await db.query("UPDATE sittings SET status = $2, scheduled_at = $3 WHERE id = $1", [s.id, next, at]);
-      await systemMessage(row.id, `${s.label} is set for ${ist(at)} (IST).${s.billable ? " Pay for it before it starts to open the room." : ""}`);
+      // v7: money a relative paid ahead (or a gift) pays for the sitting the moment it is booked
+      let status = next;
+      let paidFrom: string | null = null;
+      if (next === "scheduled") {
+        const r = await internalCall<{ paid: boolean; from?: string }>(svc.payment, `/internal/sittings/${s.id}/auto-pay`, { body: {} }).catch((e) => {
+          req.log.warn({ err: e.message }, "auto-pay failed");
+          return { paid: false, from: undefined };
+        });
+        if (r.paid) [status, paidFrom] = ["paid", r.from ?? "someone"];
+      }
+      const payNote = paidFrom ? ` Paid from what ${paidFrom} paid ahead.` : status === "scheduled" ? " Pay for it before it starts to open the room." : "";
+      await systemMessage(row.id, `${s.label} is set for ${ist(at)} (IST).${payNote}`);
       const parties = await db.query("SELECT * FROM case_parties WHERE id = ANY($1::uuid[])", [s.party_ids]);
       for (const p of parties.rows) {
         const link = p.is_owner ? `${PUBLIC_URL}/app/cases/${row.id}` : `${PUBLIC_URL}/p/${partyToken(p.id)}`;
@@ -452,7 +463,7 @@ export function buildApp(db: pg.Pool) {
       if (row.mediator_phone && (MEDIATOR_SITTING_KINDS as readonly string[]).includes(s.kind)) {
         await sms(req, row.mediator_phone, "sitting_scheduled", msg(row.preferred_language, "mediator_sitting", { case: row.display_name, label: s.label, when: when(at, row.preferred_language), link: panel.mediatorLink(row.id, row.mediator_phone) }));
       }
-      return { ok: true, status: next };
+      return { ok: true, status };
     },
   );
 
@@ -610,7 +621,7 @@ export function buildApp(db: pg.Pool) {
   // ---- internal
   app.get<{ Params: { id: string } }>("/internal/sittings/:id/quote", async (req) => {
     requireInternal(req);
-    const s = await db.query("SELECT s.*, c.owner_id, c.status AS case_status, c.title FROM sittings s JOIN cases c ON c.id = s.case_id WHERE s.id = $1", [req.params.id]);
+    const s = await db.query("SELECT s.*, c.owner_id, c.status AS case_status, c.title, c.display_name, c.preferred_language FROM sittings s JOIN cases c ON c.id = s.case_id WHERE s.id = $1", [req.params.id]);
     if (!s.rows[0]) throw new HttpError(404, "sitting_not_found");
     const ex = await db.query("SELECT expert_id, name, rate_paise, is_free FROM case_experts WHERE case_id = $1 AND expert_id = ANY($2::uuid[])", [s.rows[0].case_id, s.rows[0].expert_ids]);
     const r = s.rows[0];
@@ -618,6 +629,10 @@ export function buildApp(db: pg.Pool) {
       sittingId: r.id,
       caseId: r.case_id,
       ownerId: r.owner_id,
+      // v7: gift credit belongs to a phone number, and payers see the case by its name
+      ownerPhone: (await users([r.owner_id])).get(r.owner_id)?.phone ?? null,
+      caseName: r.display_name,
+      caseLanguage: r.preferred_language,
       caseStatus: r.case_status,
       status: r.status,
       label: r.label,
@@ -625,6 +640,26 @@ export function buildApp(db: pg.Pool) {
       billable: r.billable,
       // a free-case expert is priced at zero for the whole case
       experts: ex.rows.map((e) => ({ id: e.expert_id, name: e.name, ratePaise: e.is_free ? 0 : e.rate_paise, isFree: e.is_free })),
+    };
+  });
+
+  // v7: what a sponsor sees on their pay link: the case's name, who asked, and each sitting with its
+  // frozen rates. Never the story, the chat or anyone's notes
+  app.get<{ Params: { id: string } }>("/internal/cases/:id/pay-view", async (req) => {
+    requireInternal(req);
+    const c = (await db.query("SELECT id, owner_id, display_name, status, preferred_language FROM cases WHERE id = $1", [req.params.id])).rows[0];
+    if (!c) throw new HttpError(404, "case_not_found");
+    const [sittings, experts, owner] = await Promise.all([
+      db.query("SELECT id, seq, kind, label, minutes, status, billable, scheduled_at, expert_ids FROM sittings WHERE case_id = $1 ORDER BY seq", [c.id]),
+      db.query("SELECT expert_id, name, kind, rate_paise, is_free FROM case_experts WHERE case_id = $1 AND status = 'accepted'", [c.id]),
+      users([c.owner_id]),
+    ]);
+    const rate = new Map(experts.rows.map((e) => [e.expert_id, { id: e.expert_id, name: e.name, ratePaise: e.is_free ? 0 : e.rate_paise, isFree: e.is_free }]));
+    return {
+      caseId: c.id, ownerId: c.owner_id, ownerName: owner.get(c.owner_id)?.name ?? null, ownerPhone: owner.get(c.owner_id)?.phone ?? null,
+      caseName: c.display_name, caseStatus: c.status, caseLanguage: c.preferred_language,
+      panel: experts.rows.map((e) => ({ name: e.name, kind: e.kind })),
+      sittings: sittings.rows.map((s) => ({ id: s.id, seq: s.seq, kind: s.kind, label: s.label, minutes: s.minutes, status: s.status, billable: s.billable, scheduledAt: s.scheduled_at, experts: s.expert_ids.map((id: string) => rate.get(id)).filter(Boolean) })),
     };
   });
 
