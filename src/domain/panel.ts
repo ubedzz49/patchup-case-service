@@ -30,3 +30,31 @@ export function deadlineAction(deadline: Date, now: Date, sent: string[]): { kin
 
 // which sittings a mediator may join: the panel huddles and the joint sessions
 export const MEDIATOR_SITTING_KINDS = ["huddle", "joint"] as const;
+
+// panel notes are written after a sitting, so every expert can read them before the next one
+export function canWriteNote(sittingStatus: string): boolean {
+  return sittingStatus === "completed";
+}
+
+// the understanding note sums up what the family agreed; it only makes sense after the family has
+// sat together at least once
+export function canPublishUnderstanding(jointsCompleted: number): boolean {
+  return jointsCompleted >= 1;
+}
+
+// a family's words about an expert are only kept as a public testimonial when the rating is kind
+// enough to be one; the rater stays anonymous
+export const TESTIMONIAL_MIN_STARS = 4;
+export function keepTestimonial(stars: number, text: string | undefined): string | null {
+  const t = text?.trim() ?? "";
+  return stars >= TESTIMONIAL_MIN_STARS && t.length >= 10 ? t : null;
+}
+
+// a mediator is a trusted elder or friend the family adds: a valid mobile that isn't one of the
+// people in the dispute
+export function mediatorProblem(phone: string, partyPhones: string[]): string | null {
+  const p = phone.replace(/[^\d]/g, "").slice(-10);
+  if (!/^[6-9]\d{9}$/.test(p)) return "Enter a valid 10 digit mobile number for the mediator";
+  if (partyPhones.includes(p)) return "The mediator can't be one of the people in the disagreement";
+  return null;
+}

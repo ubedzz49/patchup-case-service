@@ -9,6 +9,7 @@ import { internalCall } from "./http/internal-client.js";
 import { inTx } from "./db/pool.js";
 import { EXPERT_REPORT_REASONS, needsProblemReport, retentionDue, TRANSCRIPT_DAYS, USER_REPORT_REASONS } from "./domain/trust.js";
 import { logger } from "./logger.js";
+import { keepTestimonial } from "./domain/panel.js";
 
 type Access = { kind: "owner" | "expert" | "admin"; expertStatus?: string };
 export interface TrustDeps {
@@ -45,8 +46,10 @@ export function registerTrust(app: FastifyInstance, d: TrustDeps) {
       db.query("SELECT id, name FROM case_parties WHERE case_id = $1", [caseId]),
     ]);
     const m = new Map<string, string>();
-    for (const r of e.rows) m.set(`expert:${r.expert_id}`, `${r.name} (${r.kind === "scholar" ? "scholar" : "counsellor"})`);
+    for (const r of e.rows) m.set(`expert:${r.expert_id}`, `${r.name} (${r.kind === "scholar" ? "scholar" : "psychologist"})`);
     for (const r of p.rows) m.set(`party:${r.id}`, r.name);
+    const med = (await db.query("SELECT mediator_name FROM cases WHERE id = $1", [caseId])).rows[0]?.mediator_name;
+    if (med) m.set(`mediator:${caseId}`, `${med} (mediator)`);
     return m;
   }
 
@@ -69,7 +72,7 @@ export function registerTrust(app: FastifyInstance, d: TrustDeps) {
   }
 
   // ---- ratings: one card per expert, after the case closes
-  app.post<{ Params: { id: string }; Body: { expertId: string; stars: number; comment?: string; problem?: { reason: string; details: string } } }>(
+  app.post<{ Params: { id: string }; Body: { expertId: string; stars: number; comment?: string; testimonial?: string; problem?: { reason: string; details: string } } }>(
     "/cases/:id/ratings",
     {
       schema: {
@@ -82,6 +85,7 @@ export function registerTrust(app: FastifyInstance, d: TrustDeps) {
             expertId: uuid,
             stars: { type: "integer", minimum: 1, maximum: 5 },
             comment: { type: "string", maxLength: 1000 },
+            testimonial: { type: "string", maxLength: 600 },
             problem: { type: "object", required: ["reason", "details"], properties: { reason: { type: "string", enum: [...USER_REPORT_REASONS] }, details: { type: "string", minLength: 10, maxLength: 2000 } } },
           },
         },
@@ -96,8 +100,8 @@ export function registerTrust(app: FastifyInstance, d: TrustDeps) {
       if (!e.rows[0]) throw new HttpError(400, "not_on_panel");
       if (needsProblemReport(req.body.stars) && !req.body.problem) throw new HttpError(400, "problem_required", "Tell us what went wrong so we can look into it");
       const inserted = await inTx(db, async (tx) => {
-        const r = await tx.query("INSERT INTO ratings (case_id, expert_id, rater_id, stars, comment) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING id", [
-          row.id, req.body.expertId, c.id, req.body.stars, req.body.comment?.trim() ?? "",
+        const r = await tx.query("INSERT INTO ratings (case_id, expert_id, rater_id, stars, comment, testimonial) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING RETURNING id", [
+          row.id, req.body.expertId, c.id, req.body.stars, req.body.comment?.trim() ?? "", keepTestimonial(req.body.stars, req.body.testimonial),
         ]);
         return !!r.rows[0];
       });

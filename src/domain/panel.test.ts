@@ -37,3 +37,27 @@ describe("deadlineAction", () => {
     expect(deadlineAction(at(-1), now, ["d7", "d2"])).toEqual({ kind: "close" });
   });
 });
+
+import { canPublishUnderstanding, canWriteNote, keepTestimonial, mediatorProblem } from "./panel.js";
+
+describe("v3 panel rules", () => {
+  it("notes are written after a sitting is complete", () => {
+    expect(canWriteNote("completed")).toBe(true);
+    expect(canWriteNote("paid")).toBe(false);
+  });
+  it("the understanding note needs one family sitting first", () => {
+    expect(canPublishUnderstanding(0)).toBe(false);
+    expect(canPublishUnderstanding(1)).toBe(true);
+  });
+  it("keeps kind, meaningful testimonials only", () => {
+    expect(keepTestimonial(5, "  She made us both feel heard.  ")).toBe("She made us both feel heard.");
+    expect(keepTestimonial(3, "It was fine, I suppose overall.")).toBeNull();
+    expect(keepTestimonial(5, "ok")).toBeNull();
+    expect(keepTestimonial(4, undefined)).toBeNull();
+  });
+  it("a mediator needs a valid phone outside the dispute", () => {
+    expect(mediatorProblem("98765 43210", ["9123456789"])).toBeNull();
+    expect(mediatorProblem("12345", [])).toMatch(/valid/);
+    expect(mediatorProblem("+91 9123456789", ["9123456789"])).toMatch(/can't be one/);
+  });
+});
