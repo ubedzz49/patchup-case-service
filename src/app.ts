@@ -4,7 +4,7 @@ import type pg from "pg";
 import { errorHandler, HttpError, isAdmin, requireAdmin, requireCaller, requireInternal, type Caller } from "./http/auth.js";
 import { internalCall } from "./http/internal-client.js";
 import { inTx } from "./db/pool.js";
-import { CASE_DAYS, CATEGORIES, MAX_PARTIES, SCHOLAR_RELIGIONS, SUBTYPES } from "./domain/catalog.js";
+import { CASE_DAYS, CATEGORIES, LANGUAGES, MAX_PARTIES, SCHOLAR_RELIGIONS, SUBTYPES } from "./domain/catalog.js";
 import { screen, type ScreeningAnswers } from "./domain/screening.js";
 import { buildPlan } from "./domain/plan.js";
 import { confirmable, joinWindowOpen, validateOptions } from "./domain/scheduling.js";
@@ -16,6 +16,7 @@ import { caseCode, caseName } from "./domain/naming.js";
 import { MEDIATOR_SITTING_KINDS, mediatorProblem } from "./domain/panel.js";
 import { registerPanelTools } from "./panel-tools.js";
 import { registerCallbacks } from "./callbacks.js";
+import { registerScale } from "./scale.js";
 
 const UPLOADS = process.env.UPLOADS_BUCKET ?? "patchup-uploads";
 const TERMS_VERSION = "2026-12-27";
@@ -670,6 +671,7 @@ export function buildApp(db: pg.Pool) {
   registerTrust(app, { db, svc, publicUrl: PUBLIC_URL, linkSecret: process.env.INTERNAL_SERVICE_TOKEN ?? "", access, partyContext, sms, notify, systemMessage });
   registerStall(app, { db, svc, publicUrl: PUBLIC_URL, users, sms, notify, systemMessage });
   panel = registerPanelTools(app, { db, publicUrl: PUBLIC_URL, linkSecret: process.env.INTERNAL_SERVICE_TOKEN ?? "", access, partyContext, partyToken, joinTicket, users, sms, notify, systemMessage });
+  registerScale(app, { db, svc, access });
 
   return app;
 }
@@ -717,7 +719,7 @@ const createCaseSchema = {
     voiceNoteKey: { type: "string", maxLength: 200 },
     sinceText: { type: "string", maxLength: 100 },
     hopedOutcome: { type: "string", maxLength: 1000 },
-    preferredLanguage: { type: "string", enum: ["en", "hi", "ur"] },
+    preferredLanguage: { type: "string", enum: LANGUAGES },
     parties: {
       type: "array",
       minItems: 2,
@@ -730,7 +732,7 @@ const createCaseSchema = {
           name: { type: "string", minLength: 2, maxLength: 80 },
           relation: { type: "string", minLength: 2, maxLength: 60 },
           phone: { type: "string", maxLength: 20 },
-          language: { type: "string", enum: ["en", "hi", "ur"] },
+          language: { type: "string", enum: LANGUAGES },
           religion: { type: "string", enum: ["islam", "hinduism", "christianity", "sikhism", "other", "none", "unsaid"] },
         },
       },

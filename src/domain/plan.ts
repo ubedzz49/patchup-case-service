@@ -17,6 +17,10 @@ export interface PlanScholar extends PlanExpert {
 
 // the three joint sittings tell a story: hear each other, understand each other, mend
 export const JOINT_STAGES = ["Listening", "Understanding", "Mending"] as const;
+// a family sitting gives every voice room: 60 minutes for two people, 15 more for each extra person
+export function jointMinutes(people: number): number {
+  return 60 + 15 * Math.max(0, people - 2);
+}
 export interface PlannedSitting {
   seq: number;
   kind: SittingKind;
@@ -55,7 +59,7 @@ export function buildPlan(parties: PlanParty[], psychologist: PlanExpert, schola
   for (let round = 1; round <= 3; round++) {
     const stage = JOINT_STAGES[round - 1];
     out.push({ kind: "huddle", label: `Panel prep before “${stage}”`, partyIds: [], expertIds: allExperts, minutes: 10, billable: false });
-    out.push({ kind: "joint", label: `${together}, together: ${stage}`, partyIds: everyone, expertIds: allExperts, minutes: 60, billable: true });
+    out.push({ kind: "joint", label: `${together}, together: ${stage}`, partyIds: everyone, expertIds: allExperts, minutes: jointMinutes(parties.length), billable: true });
     if (round < 3) {
       parties.forEach((p, i) => out.push({ kind: "check_in", label: `${who(p, i)}'s check-in with the panel`, partyIds: [p.id], expertIds: allExperts, minutes: 15, billable: true }));
     }

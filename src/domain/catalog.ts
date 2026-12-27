@@ -15,4 +15,7 @@ export const SUBTYPES: Record<string, string[]> = {
 export const CATEGORIES = Object.keys(SUBTYPES);
 export const SCHOLAR_RELIGIONS = ["islam", "hinduism", "christianity", "sikhism"];
 export const CASE_DAYS = 30;
-export const MAX_PARTIES = Number(process.env.MAX_PARTIES ?? 2);
+// group disputes: up to four people in one case (a family of brothers, a joint family)
+export const MAX_PARTIES = Number(process.env.MAX_PARTIES ?? 4);
+// spoken languages a sitting can be held in
+export const LANGUAGES = ["en", "hi", "ur", "bn", "mr", "gu", "pa", "ta", "te", "kn", "ml"];

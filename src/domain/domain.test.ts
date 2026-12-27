@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildPlan } from "./plan.js";
+import { buildPlan, jointMinutes } from "./plan.js";
 import { screen } from "./screening.js";
 import { confirmable, joinWindowOpen, validateOptions } from "./scheduling.js";
 
@@ -36,6 +36,22 @@ describe("buildPlan", () => {
     expect(scholarSittings[0]).toMatchObject({ partyIds: ["a"], expertIds: ["s-muslim"] });
     expect(scholarSittings[1]).toMatchObject({ partyIds: ["b"], expertIds: ["s-hindu"] });
     expect(plan.find((s) => s.kind === "joint")!.expertIds).toEqual(["psy", "s-hindu", "s-muslim"]);
+  });
+});
+
+describe("group cases", () => {
+  it("plans one-on-ones and check-ins for each of four people, with longer family sittings", () => {
+    const people = ["Imran", "Salman", "Ayesha", "Farhan"].map((name, i) => ({ id: `p${i}`, religion: "islam", name }));
+    const plan = buildPlan(people, { id: "psy" }, [{ id: "sch", religion: "islam" }]);
+    expect(plan.filter((s) => s.kind === "one_on_one")).toHaveLength(8);
+    expect(plan.filter((s) => s.kind === "check_in")).toHaveLength(8);
+    const joint = plan.find((s) => s.kind === "joint")!;
+    expect(joint.minutes).toBe(90);
+    expect(joint.partyIds).toEqual(["p0", "p1", "p2", "p3"]);
+    expect(joint.label).toBe("Imran, Salman, Ayesha & Farhan, together: Listening");
+  });
+  it("adds 15 minutes per person beyond two", () => {
+    expect([2, 3, 4].map(jointMinutes)).toEqual([60, 75, 90]);
   });
 });
 
