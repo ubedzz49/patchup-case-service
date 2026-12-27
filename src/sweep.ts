@@ -26,3 +26,13 @@ export function startSittingSweep(db: pg.Pool, everyMs = 60_000) {
   };
   return setInterval(tick, everyMs);
 }
+
+// recordings of closed cases are deleted RECORDING_RETENTION_HOURS (72) after the last meeting
+// unless a report is open; the rule lives behind /internal/retention/run so tests can trigger it
+export function startRetentionSweep(everyMs = 10 * 60_000) {
+  const tick = () =>
+    internalCall<{ purged: string[] }>(CASE_SELF, "/internal/retention/run", { body: {} })
+      .then((r) => r.purged.length && logger.info({ purged: r.purged.length }, "recordings purged"))
+      .catch((err) => logger.warn({ err: (err as Error).message }, "retention sweep failed"));
+  return setInterval(tick, everyMs);
+}
