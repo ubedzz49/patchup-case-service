@@ -148,10 +148,15 @@ export function registerScale(app: FastifyInstance, d: ScaleDeps) {
     }
     const rate = (resolved: number, closed: number) => (closed ? Math.round((resolved / closed) * 100) : null);
 
-    // how far each case got; a case that ended stopped at the last step it reached
+    // how far each case got. Steps are cumulative: a case that reached a family sitting (or mended)
+    // counts as past the earlier steps even if, say, its one-on-ones were skipped
+    const mendedCase = (r: (typeof rows)[number]) => ["resolved", "partly"].includes(r.outcome);
+    const reachedFamily = (r: (typeof rows)[number]) => !!r.joint || mendedCase(r);
+    const reachedFirst = (r: (typeof rows)[number]) => !!r.one_on_one || reachedFamily(r);
+    const reachedPanel = (r: (typeof rows)[number]) => !!r.panel_ready || reachedFirst(r);
     const ended = rows.filter((r) => r.status === "closed" || r.status === "cancelled");
     const stoppedAt = (r: (typeof rows)[number]) =>
-      !r.panel_ready ? "before_panel" : !r.one_on_one ? "before_first_call" : !r.joint ? "before_family_sitting" : "after_family_sitting";
+      !reachedPanel(r) ? "before_panel" : !reachedFirst(r) ? "before_first_call" : !reachedFamily(r) ? "before_family_sitting" : "after_family_sitting";
     const stops: Record<string, number> = { before_panel: 0, before_first_call: 0, before_family_sitting: 0, after_family_sitting: 0 };
     for (const r of ended.filter((x) => !["resolved", "partly"].includes(x.outcome))) stops[stoppedAt(r)]++;
 
@@ -169,10 +174,10 @@ export function registerScale(app: FastifyInstance, d: ScaleDeps) {
       },
       funnel: [
         { step: "registered", cases: rows.length },
-        { step: "panel_ready", cases: rows.filter((r) => r.panel_ready).length },
-        { step: "first_call", cases: rows.filter((r) => r.one_on_one).length },
-        { step: "family_sitting", cases: rows.filter((r) => r.joint).length },
-        { step: "mended", cases: resolvedAll.length },
+        { step: "panel_ready", cases: rows.filter(reachedPanel).length },
+        { step: "first_call", cases: rows.filter(reachedFirst).length },
+        { step: "family_sitting", cases: rows.filter(reachedFamily).length },
+        { step: "mended", cases: rows.filter(mendedCase).length },
       ],
       dropOff: stops,
       byCategory: [...byCategory.values()].map((b) => ({ ...b, resolutionRate: rate(b.resolved + b.partly, b.closed) })).sort((a, b) => b.registered - a.registered),
