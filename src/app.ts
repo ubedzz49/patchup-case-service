@@ -15,6 +15,7 @@ import { partyLinkExpired } from "./domain/trust.js";
 import { caseCode, caseName } from "./domain/naming.js";
 import { MEDIATOR_SITTING_KINDS, mediatorProblem } from "./domain/panel.js";
 import { registerPanelTools } from "./panel-tools.js";
+import { registerCallbacks } from "./callbacks.js";
 
 const UPLOADS = process.env.UPLOADS_BUCKET ?? "patchup-uploads";
 const TERMS_VERSION = "2026-12-27";
@@ -59,6 +60,7 @@ export function buildApp(db: pg.Pool) {
   const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? "info" } });
   // assigned once the v3 routes are registered (below); used by activation and confirmation
   let panel!: ReturnType<typeof registerPanelTools>;
+  const callbacks = registerCallbacks(app, { db, uploads: UPLOADS, sms: (req, phone, template, body) => internalCall(svc.notify, "/internal/sms", { body: { phone, template, body } }).catch((e) => req.log.warn({ err: e.message, template }, "sms failed")) });
   app.setErrorHandler(errorHandler);
   app.get("/healthz", async () => ({ ok: true }));
 
@@ -126,6 +128,7 @@ export function buildApp(db: pg.Pool) {
       stalledAt: row.stalled_at,
       extendedAt: row.extended_at,
       forfeited: row.forfeited,
+      intakeCall: await callbacks.intakeView(row.intake_callback_id),
       mediator: row.mediator_name ? { name: row.mediator_name, phone: seePhones ? row.mediator_phone : undefined } : null,
       myRole: a.kind,
       myExpertStatus: a.expertStatus ?? null,
@@ -208,6 +211,8 @@ export function buildApp(db: pg.Pool) {
     if (scholars.length === 2 && scholars[0]!.religion === scholars[1]!.religion) throw new HttpError(400, "same_faith_scholars", "Two scholars are only for people of different faiths");
 
     const newId = crypto.randomUUID();
+    // if our team took this person's story on a call, the notes and recording come along
+    const intakeId = await callbacks.intakeFor(owner.phone);
     const displayName = caseName(parties.map((p) => p.name), newId);
     const insertCase = () => inTx(db, async (tx) => {
       const { rows } = await tx.query(
@@ -217,6 +222,10 @@ export function buildApp(db: pg.Pool) {
         [c.id, b.ownerIsParty, b.category, b.subType, b.title.trim(), b.description.trim(), b.voiceNoteKey ?? null, b.sinceText ?? "", b.hopedOutcome ?? "", b.preferredLanguage ?? "en", b.wantsScholar, b.shareRecordings, JSON.stringify(b.screening), TERMS_VERSION, newId, caseCode(), displayName, mediator?.name ?? null, mediator?.phone ?? null],
       );
       const id = rows[0].id;
+      if (intakeId) {
+        await tx.query("UPDATE cases SET intake_callback_id = $2 WHERE id = $1", [id, intakeId]);
+        await tx.query("UPDATE callbacks SET case_id = $1 WHERE id = $2", [id, intakeId]);
+      }
       for (const [i, p] of parties.entries()) {
         await tx.query("INSERT INTO case_parties (case_id, ordinal, name, relation, phone, language, religion, is_owner) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)", [
           id, i + 1, p.name.trim(), p.relation.trim(), p.phone, p.language ?? "en", p.religion ?? null, b.ownerIsParty && i === 0,
@@ -558,6 +567,20 @@ export function buildApp(db: pg.Pool) {
     if (!s.party_ids.includes(party.id)) throw new HttpError(403, "not_in_sitting");
     return joinTicket(row, s, `party:${party.id}`, party.name, "party");
   });
+
+  // WhatsApp next to SMS for a family member; their SMS link proves the phone is theirs
+  app.get<{ Params: { token: string } }>("/public/party/:token/whatsapp", async (req) => {
+    const { party } = await partyContext(req.params.token);
+    return internalCall<{ on: boolean }>(svc.notify, "/internal/whatsapp", { body: { phone: party.phone } });
+  });
+  app.put<{ Params: { token: string }; Body: { on: boolean } }>(
+    "/public/party/:token/whatsapp",
+    { schema: { body: { type: "object", required: ["on"], properties: { on: { type: "boolean" } } } } },
+    async (req) => {
+      const { party } = await partyContext(req.params.token);
+      return internalCall<{ on: boolean }>(svc.notify, "/internal/whatsapp", { body: { phone: party.phone, on: req.body.on } });
+    },
+  );
 
   // ---- admin
   app.get<{ Querystring: { status?: string } }>("/admin/cases", async (req) => {
