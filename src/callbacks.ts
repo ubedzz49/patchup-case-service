@@ -1,6 +1,7 @@
 // v4 call requests: "Call me instead" (intake) and "Explain Patch Up first" (a free 10-minute call
 // at a chosen slot). Public to request, an admin queue to work through, and the intake call's
 // notes and recording follow the caller into the case they register
+import { LANGUAGES } from "./domain/catalog.js";
 import crypto from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type pg from "pg";
@@ -34,7 +35,7 @@ export function registerCallbacks(app: FastifyInstance, d: CallbackDeps) {
             kind: { type: "string", enum: ["intake", "explain"] },
             name: { type: "string", minLength: 2, maxLength: 80 },
             phone: { type: "string", maxLength: 20 },
-            language: { type: "string", enum: ["en", "hi", "ur"] },
+            language: { type: "string", enum: LANGUAGES },
             bestTime: { type: "string", maxLength: 80 },
             slotAt: { type: "string", format: "date-time" },
             note: { type: "string", maxLength: 1000 },
